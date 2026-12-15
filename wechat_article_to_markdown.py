@@ -17,24 +17,64 @@ WeChat Article to Markdown — 微信公众号文章抓取 & Markdown 转换工�
 转换为干净的 Markdown 文件，图片自动下载到本地。
 """
 
+import argparse
 import asyncio
+import html as html_mod
 import re
 import sys
 from pathlib import Path
+from urllib.parse import urlparse, urlunparse
 
 import httpx
 import markdownify
 from bs4 import BeautifulSoup
 from camoufox.async_api import AsyncCamoufox
 
-# Write results to the current working directory by default.
-OUTPUT_DIR = Path.cwd() / "output"
+# Default output directory (current working directory / output)
+DEFAULT_OUTPUT_DIR = Path.cwd() / "output"
 IMAGE_CONCURRENCY = 5
 
 
 # ============================================================
 # Helpers
 # ============================================================
+
+
+def normalize_wechat_url(raw: str) -> str:
+    """Normalize a pasted WeChat article URL.
+
+    Handles common issues:
+    - Terminal/zsh auto-escaped backslashes (``\\&``, ``\\?``)
+    - HTML entities (``&amp;``)
+    - Missing or http scheme on mp.weixin.qq.com
+    - Stray quote wrappers from copy-paste
+    """
+    s = str(raw or "").strip()
+    if not s:
+        return s
+
+    # Strip wrapping quotes / angle brackets
+    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+        s = s[1:-1].strip()
+    if s.startswith("<") and s.endswith(">"):
+        s = s[1:-1].strip()
+
+    # Remove backslash escapes before URL-significant characters
+    s = re.sub(r"\\+([:/&?=#%])", r"\1", s)
+
+    # Decode HTML entities
+    s = html_mod.unescape(s)
+
+    # Allow bare hostnames
+    if s.startswith("mp.weixin.qq.com/") or s.startswith("//mp.weixin.qq.com/"):
+        s = "https://" + s.lstrip("/")
+
+    # Force https for mp.weixin.qq.com
+    parsed = urlparse(s)
+    if parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() == "mp.weixin.qq.com":
+        s = urlunparse(("https", "mp.weixin.qq.com", parsed.path, parsed.params, parsed.query, parsed.fragment))
+
+    return s
 
 
 def extract_publish_time(html: str) -> str:
@@ -268,7 +308,17 @@ def build_markdown(meta: dict, body_md: str) -> str:
 # ============================================================
 
 
-async def fetch_article(url: str) -> None:
+async def fetch_article(url: str, output_dir: Path | None = None) -> None:
+    """
+    抓取微信公众号文章并转换为 Markdown。
+
+    Args:
+        url: 微信文章 URL
+        output_dir: 输出目录，默认为 DEFAULT_OUTPUT_DIR
+    """
+    if output_dir is None:
+        output_dir = DEFAULT_OUTPUT_DIR
+
     print(f"🔄 正在抓取: {url}")
 
     # 使用 Camoufox 反检测浏览器获取完整 HTML
@@ -292,9 +342,10 @@ async def fetch_article(url: str) -> None:
     meta = extract_metadata(soup, html)
     if not meta["title"]:
         print("❌ 未能提取到文章标题，可能触发了验证码")
-        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        (OUTPUT_DIR / "debug.html").write_text(html, encoding="utf-8")
-        print("已保存原始 HTML 到 output/debug.html")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        debug_path = output_dir / "debug.html"
+        debug_path.write_text(html, encoding="utf-8")
+        print(f"已保存原始 HTML 到 {debug_path}")
         sys.exit(1)
 
     meta["source_url"] = url
@@ -313,7 +364,7 @@ async def fetch_article(url: str) -> None:
 
     # 下载图片
     safe_title = re.sub(r'[/\\?%*:|"<>]', "_", meta["title"])[:80]
-    article_dir = OUTPUT_DIR / safe_title
+    article_dir = output_dir / safe_title
     img_dir = article_dir / "images"
     img_dir.mkdir(parents=True, exist_ok=True)
 
@@ -330,17 +381,31 @@ async def fetch_article(url: str) -> None:
 
 
 def main():
-    if len(sys.argv) < 2:
-        print("Usage: python main.py <wechat-article-url>")
-        sys.exit(1)
+    parser = argparse.ArgumentParser(
+        description="微信公众号文章抓取 & Markdown 转换工具"
+    )
+    parser.add_argument("url", help="微信公众号文章 URL")
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=DEFAULT_OUTPUT_DIR,
+        help=f"输出目录 (默认: {DEFAULT_OUTPUT_DIR})",
+    )
 
-    url = sys.argv[1]
+    args = parser.parse_args()
+    raw_url = args.url
+    url = normalize_wechat_url(raw_url)
+    if url != raw_url:
+        print("ℹ️  已自动清理 URL 中的转义字符 / HTML 实体。")
+
     if not url.startswith("https://mp.weixin.qq.com/"):
-        print("❌ 请输入有效的微信文章 URL (https://mp.weixin.qq.com/...)")
+        print("❌ 请输入有效的微信文章 URL (mp.weixin.qq.com)")
+        print("提示：请用引号包住完整 URL；若粘贴后出现反斜杠转义，脚本会自动清理。")
         sys.exit(1)
 
     try:
-        asyncio.run(fetch_article(url))
+        asyncio.run(fetch_article(url, output_dir=args.output))
     except Exception as e:
         print(f"❌ 抓取失败: {e}")
         sys.exit(1)
